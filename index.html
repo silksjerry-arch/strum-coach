@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strum Coach</title>
+<style>
+  :root { --bg:#14161a; --card:#1e2127; --text:#e8e8e8; --dim:#8a8f98; --green:#2ecc71; --red:#e74c3c; --orange:#f39c12; --blue:#3498db; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system, system-ui, sans-serif; background:var(--bg); color:var(--text); padding:16px; }
+  h1 { margin:0 0 4px; font-size:22px; }
+  .sub { color:var(--dim); font-size:13px; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; margin-bottom:14px; }
+  .row { display:flex; flex-wrap:wrap; gap:14px; align-items:center; }
+  label { font-size:13px; color:var(--dim); display:flex; flex-direction:column; gap:4px; }
+  input[type=range] { width:160px; }
+  select, button { font-size:15px; padding:8px 12px; border-radius:8px; border:none; }
+  button { background:var(--blue); color:#fff; font-weight:600; cursor:pointer; }
+  button.stop { background:var(--red); }
+  .val { color:var(--text); font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(8, 1fr); gap:6px; margin-top:6px; }
+  .count { text-align:center; font-size:13px; color:var(--dim); }
+  .box { aspect-ratio:1/1.2; border-radius:10px; background:#2a2e36; display:flex; flex-direction:column;
+         align-items:center; justify-content:center; font-size:26px; font-weight:700; cursor:pointer;
+         border:3px solid transparent; transition:background .08s; user-select:none; }
+  .box .ms { font-size:12px; font-weight:500; margin-top:4px; min-height:14px; }
+  .box.rest { color:#555; }
+  .box.now { border-color:#fff; }
+  .box.good { background:var(--green); color:#000; }
+  .box.off { background:var(--red); }
+  .box.extra { background:var(--orange); color:#000; }
+  .box.miss { background:#444; color:#999; }
+  .stats { display:flex; gap:24px; font-size:15px; }
+  .stats b { font-size:22px; display:block; }
+  .meter { height:8px; background:#2a2e36; border-radius:4px; overflow:hidden; margin-top:6px; }
+  .meter div { height:100%; width:0; background:var(--green); }
+  .hint { color:var(--dim); font-size:13px; line-height:1.5; }
+</style>
+</head>
+<body>
+<h1>Strum Coach</h1>
+<div class="sub">Plays a click, listens to your strums through the mic, and grades your timing.</div>
+
+<div id="err" class="card" style="display:none;background:#5a1e1e"></div>
+<div class="card row">
+  <button id="startBtn">Start</button>
+  <label>Tempo <span class="val" id="bpmVal">80 BPM</span><input type="range" id="bpm" min="40" max="160" value="80"></label>
+  <label>Pattern
+    <select id="patternSel"></select>
+  </label>
+  <label>Click volume <span class="val" id="clickVal">60%</span><input type="range" id="clickVol" min="0" max="100" value="60"></label>
+</div>
+
+<div class="card">
+  <div class="grid" id="counts"></div>
+  <div class="grid" id="grid"></div>
+  <div class="hint" style="margin-top:8px">Tap a box to change it: D (down) → U (up) → – (skip).</div>
+</div>
+
+<div class="card stats">
+  <div><b id="hitPct">–</b>on time</div>
+  <div><b id="avgMs">–</b>average</div>
+  <div><b id="extraCt">0</b>extra strums</div>
+  <div><b id="missCt">0</b>missed</div>
+</div>
+
+<div class="card row">
+  <label>Mic sensitivity <span class="val" id="sensVal">50</span><input type="range" id="sens" min="1" max="100" value="50"></label>
+  <label>On-time window <span class="val" id="tolVal">±40 ms</span><input type="range" id="tol" min="15" max="100" value="40"></label>
+  <label>Latency fix <span class="val" id="latVal">0 ms</span><input type="range" id="lat" min="-150" max="150" value="0"></label>
+  <label style="flex:1;min-width:160px">Mic level<div class="meter"><div id="meter"></div></div></label>
+</div>
+
+<div class="card hint">
+  <b>Tips</b><br>
+  • Wear headphones so the mic doesn't hear the click as a strum.<br>
+  • If every strum reads late (or early) by about the same amount, move <i>Latency fix</i> until good strums read near 0.<br>
+  • If it misses strums, raise sensitivity. If it counts extras when you're quiet, lower it.
+</div>
+
+<script>
+// ---------- Patterns (8 eighth-note slots: 1 & 2 & 3 & 4 &) ----------
+const PATTERNS = {
+  "Hotel California": ["D","-","D","U","-","U","D","U"],
+  "Old Faithful (D DU UDU)": ["D","-","D","U","-","U","D","U"],
+  "All downs (quarters)": ["D","-","D","-","D","-","D","-"],
+  "All eighths (DUDU)": ["D","U","D","U","D","U","D","U"],
+  "Custom": ["D","-","D","-","D","-","D","-"]
+};
+const COUNTS = ["1","&","2","&","3","&","4","&"];
+let pattern = [...PATTERNS["Hotel California"]];
+
+const $ = id => document.getElementById(id);
+const sel = $("patternSel");
+Object.keys(PATTERNS).forEach(n => sel.add(new Option(n, n)));
+sel.onchange = () => { pattern = [...PATTERNS[sel.value]]; drawGrid(); };
+
+COUNTS.forEach(c => { const d = document.createElement("div"); d.className = "count"; d.textContent = c; $("counts").appendChild(d); });
+const boxes = [];
+for (let i = 0; i < 8; i++) {
+  const b = document.createElement("div");
+  b.className = "box";
+  b.innerHTML = '<span class="sym"></span><span class="ms"></span>';
+  b.onclick = () => {
+    const order = ["D","U","-"];
+    pattern[i] = order[(order.indexOf(pattern[i]) + 1) % 3];
+    sel.value = "Custom"; PATTERNS["Custom"] = [...pattern];
+    drawGrid();
+  };
+  $("grid").appendChild(b); boxes.push(b);
+}
+function drawGrid() {
+  boxes.forEach((b, i) => {
+    b.querySelector(".sym").textContent = pattern[i] === "-" ? "–" : (pattern[i] === "D" ? "↓" : "↑");
+    b.classList.toggle("rest", pattern[i] === "-");
+  });
+}
+drawGrid();
+
+// ---------- Settings ----------
+const settings = { bpm: 80, clickVol: 0.6, sens: 50, tol: 40, lat: 0 };
+function bind(id, key, fmt, scale = 1) {
+  const el = $(id);
+  const upd = () => { settings[key] = el.value * scale; $(id + "Val").textContent = fmt(+el.value); };
+  el.oninput = upd; upd();
+}
+bind("bpm", "bpm", v => v + " BPM");
+bind("clickVol", "clickVol", v => v + "%", 0.01);
+bind("sens", "sens", v => v);
+bind("tol", "tol", v => "±" + v + " ms");
+bind("lat", "lat", v => (v > 0 ? "+" : "") + v + " ms");
+
+// ---------- Audio ----------
+let ctx, running = false, startTime = 0, schedTimer, uiTimer, micStream, workletNode;
+let nextClickTime = 0, clickIndex = 0;
+let slotState = [];   // per absolute slot: {hit, expected, graded}
+let stats = { good: 0, total: 0, sumAbs: 0, extra: 0, miss: 0 };
+
+const slotDur = () => 60 / settings.bpm / 2;   // eighth note in seconds
+
+function playClick(t, accent) {
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.value = accent ? 1500 : 1000;
+  g.gain.setValueAtTime(settings.clickVol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+  o.connect(g).connect(ctx.destination);
+  o.start(t); o.stop(t + 0.06);
+}
+
+function scheduler() {
+  // clicks on quarter notes, 1-bar count-in included
+  while (nextClickTime < ctx.currentTime + 0.12) {
+    playClick(nextClickTime, clickIndex % 4 === 0);
+    clickIndex++;
+    nextClickTime += 60 / settings.bpm;
+  }
+}
+
+const workletCode = `
+class OnsetProc extends AudioWorkletProcessor {
+  constructor() { super(); this.prev = 0; this.lastOnset = -1; this.thresh = 0.02; this.port.onmessage = e => this.thresh = e.data; this.frames = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    let sum = 0; for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
+    const rms = Math.sqrt(sum / ch.length);
+    const t = currentFrame / sampleRate;
+    if (rms > this.thresh && rms > this.prev * 1.8 && t - this.lastOnset > 0.09) {
+      this.lastOnset = t; this.port.postMessage({ type: "onset", t, rms });
+    }
+    this.prev = this.prev * 0.6 + rms * 0.4;
+    if (++this.frames % 8 === 0) this.port.postMessage({ type: "level", rms });
+    return true;
+  }
+}
+registerProcessor("onset-proc", OnsetProc);`;
+
+function sensToThresh() { return 0.2 * Math.pow(0.02, settings.sens / 100); } // 0.2 .. 0.004
+
+async function start() {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+  await ctx.resume();
+  if (!workletNode) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+      throw new Error("This window can't use the microphone. Open the file in Chrome or Safari on your Mac.");
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const src = ctx.createMediaStreamSource(micStream);
+    const handle = d => {
+      if (d.type === "level") $("meter").style.width = Math.min(100, d.rms * 400) + "%";
+      else if (running) onOnset(d.t);
+    };
+    try {
+      const url = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+      await ctx.audioWorklet.addModule(url);
+      workletNode = new AudioWorkletNode(ctx, "onset-proc");
+      src.connect(workletNode);
+      workletNode.port.onmessage = e => handle(e.data);
+    } catch (e) {
+      // Fallback: older ScriptProcessor detector (works where AudioWorklet is blocked)
+      const proc = ctx.createScriptProcessor(512, 1, 1);
+      let prev = 0, lastOnset = -1, thresh = 0.02, n = 0;
+      proc.onaudioprocess = ev => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        let sum = 0; for (let i = 0; i < ch.length; i++) sum += ch[i] * ch[i];
+        const rms = Math.sqrt(sum / ch.length);
+        const t = ev.playbackTime - ch.length / ctx.sampleRate;
+        if (rms > thresh && rms > prev * 1.8 && t - lastOnset > 0.09) { lastOnset = t; handle({ type: "onset", t }); }
+        prev = prev * 0.6 + rms * 0.4;
+        if (++n % 2 === 0) handle({ type: "level", rms });
+      };
+      const mute = ctx.createGain(); mute.gain.value = 0;
+      src.connect(proc); proc.connect(mute).connect(ctx.destination);
+      workletNode = { port: { postMessage: v => { thresh = v; } } };
+    }
+  }
+  stats = { good: 0, total: 0, sumAbs: 0, extra: 0, miss: 0 };
+  slotState = [];
+  startTime = ctx.currentTime + 0.2;
+  nextClickTime = startTime; clickIndex = 0;
+  running = true;
+  schedTimer = setInterval(scheduler, 25);
+  uiTimer = setInterval(updateUI, 30);
+  $("startBtn").textContent = "Stop"; $("startBtn").classList.add("stop");
+  resetBoxes();
+}
+
+function stop() {
+  running = false;
+  clearInterval(schedTimer); clearInterval(uiTimer);
+  $("startBtn").textContent = "Start"; $("startBtn").classList.remove("stop");
+  boxes.forEach(b => b.classList.remove("now"));
+}
+
+function showErr(msg) { const e = $("err"); e.textContent = msg; e.style.display = "block"; }
+window.addEventListener("error", e => showErr("Error: " + (e.message || "script error") + (e.lineno ? " (line " + e.lineno + ")" : "")));
+$("startBtn").onclick = () => { $("err").style.display = "none"; running ? stop() : start().catch(err => { stop(); showErr("Couldn't start: " + (err && err.message ? err.message : err)); }); };
+
+// Bar 0 is the count-in; grading starts at bar 1.
+const countInSlots = 8;
+
+function onOnset(tRaw) {
+  workletNode.port.postMessage(sensToThresh());
+  const t = tRaw - settings.lat / 1000;
+  const rel = (t - startTime) / slotDur();
+  const slot = Math.round(rel);
+  if (slot < countInSlots) return;
+  const devMs = (rel - slot) * slotDur() * 1000;
+  const st = slotState[slot] || (slotState[slot] = {});
+  if (st.hit) return; // already counted a strum here
+  st.hit = true; st.dev = devMs;
+  const idx = slot % 8;
+  const box = boxes[idx];
+  if (pattern[idx] === "-") {
+    stats.extra++;
+    setBox(box, "extra", "extra");
+  } else {
+    stats.total++; stats.sumAbs += devMs;
+    const good = Math.abs(devMs) <= settings.tol;
+    if (good) stats.good++;
+    const txt = (devMs > 0 ? "+" : "") + Math.round(devMs) + "ms";
+    setBox(box, good ? "good" : "off", txt);
+  }
+}
+
+function setBox(box, cls, txt) {
+  box.classList.remove("good", "off", "extra", "miss");
+  box.classList.add(cls);
+  box.querySelector(".ms").textContent = txt;
+}
+function resetBoxes() { boxes.forEach(b => { b.classList.remove("good","off","extra","miss","now"); b.querySelector(".ms").textContent = ""; }); }
+
+let lastBar = -1;
+function updateUI() {
+  if (!ctx) return;
+  workletNode && workletNode.port.postMessage(sensToThresh());
+  const rel = (ctx.currentTime - startTime) / slotDur();
+  const cur = Math.floor(rel + 0.5);
+  const bar = Math.floor(cur / 8);
+  if (bar !== lastBar && cur >= countInSlots) { lastBar = bar; resetBoxes(); }
+  boxes.forEach((b, i) => b.classList.toggle("now", cur >= 0 && i === ((cur % 8) + 8) % 8));
+  // misses: a slot that's past its window with no strum
+  const done = Math.floor(rel - 0.5);
+  for (let s = countInSlots; s < done; s++) {
+    const st = slotState[s] || (slotState[s] = {});
+    if (st.graded) continue;
+    st.graded = true;
+    if (!st.hit && pattern[s % 8] !== "-") {
+      stats.miss++; stats.total++;
+      if (Math.floor(s / 8) === bar) setBox(boxes[s % 8], "miss", "miss");
+    }
+  }
+  const hits = stats.total - stats.miss;
+  $("hitPct").textContent = stats.total ? Math.round(100 * stats.good / stats.total) + "%" : "–";
+  $("avgMs").textContent = hits ? ((stats.sumAbs / hits > 0 ? "+" : "") + Math.round(stats.sumAbs / hits) + " ms") : "–";
+  $("extraCt").textContent = stats.extra;
+  $("missCt").textContent = stats.miss;
+}
+</script>
+</body>
+</html>
